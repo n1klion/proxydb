@@ -1,0 +1,19 @@
+[package]
+name = "proxydb-cli"
+description = "proxydb: read-only database CLI for AI agents (talks to proxydbd)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "proxydb"
+path = "src/main.rs"
+
+[dependencies]
+bson = "2.15"
+flate2 = "1"
+clap = { version = "4", features = ["derive", "wrap_help"] }
+proxydb-core = { path = "../core" }
+proxydb-mongo = { path = "../mongo" }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util"] }

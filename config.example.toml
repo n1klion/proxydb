@@ -1,0 +1,28 @@
+# proxydbd config. Default location: ~/.config/proxydb/config.toml (or $PROXYDB_CONFIG).
+# Credentials are NEVER written here: `uri` is a reference resolved when the daemon starts.
+#   env:VAR                    environment variable of the proxydbd process
+#   file:/path                 file contents (chmod 600)
+#   keychain:SERVICE[#ACCOUNT] macOS Keychain generic password (account defaults to "proxydb")
+#   cmd:COMMAND                stdout of a shell command, e.g. cmd:op read op://vault/mongo/uri
+
+# socket = "~/.proxydb/proxydb.sock"
+# audit_log = "~/.proxydb/audit.jsonl"
+# audit = true
+
+[connections.prod]
+kind = "mongo"
+uri = "keychain:proxydb-prod"
+default = true
+# Namespaces (db.collection, `*` wildcard) the agent may read. Omit to allow all
+# (system.* collections are always hidden unless listed explicitly).
+allow = ["app.*", "analytics.events"]
+# Masked fields: values become "***" at any depth and cannot be used in queries.
+mask = [
+  "password",
+  "token",
+  { collections = ["app.users"], fields = ["email", "phone"] },
+]
+
+[connections.stage]
+kind = "mongo"
+uri = "env:MONGO_STAGE_URI"

@@ -1,0 +1,26 @@
+[package]
+name = "proxydb-mongo"
+description = "MongoDB backend for proxydb: read-only operations, validation, masking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Daemon side: validation and execution against a real server.
+server = ["dep:async-trait", "dep:bson", "dep:futures-util", "dep:mongodb", "dep:proxydb-core", "dep:tokio", "dep:toml"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+async-trait = { version = "0.1", optional = true }
+bson = { version = "2.15", optional = true }
+futures-util = { version = "0.3", optional = true }
+mongodb = { version = "3", optional = true }
+proxydb-core = { path = "../core", optional = true }
+tokio = { version = "1", features = ["sync"], optional = true }
+toml = { version = "0.9", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

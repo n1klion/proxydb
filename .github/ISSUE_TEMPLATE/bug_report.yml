@@ -1,0 +1,35 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include credentials, connection strings or real data. Security issues → private security advisory.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Command you ran and the output (stdout/stderr, exit code).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant config (redacted)
+      description: The `[connections.*]` section without the `uri` value.
+      render: toml
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "`proxydb --version`, MongoDB server version, OS"
+    validations:
+      required: true

@@ -1,0 +1,27 @@
+name: Feature request
+description: A new command, backend, option or behavior
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you (or the agent) trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: How it could look on the CLI / in the config.
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Read-only and security impact
+      description: Could this let an agent write data, run code, read outside the allowlist or see masked fields?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
