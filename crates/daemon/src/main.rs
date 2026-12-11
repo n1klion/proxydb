@@ -121,9 +121,14 @@ async fn connect_all(config: &Config) -> Result<BTreeMap<String, Conn>, String> 
                     .await
                     .map_err(|e| format!("connection {name}: {e}"))?,
             ),
+            proxydb_clickhouse::KIND => Arc::new(
+                proxydb_clickhouse::ClickHouseConnection::connect(&uri, c.settings.clone())
+                    .await
+                    .map_err(|e| format!("connection {name}: {e}"))?,
+            ),
             other => {
                 return Err(format!(
-                    "connection {name}: unsupported kind {other:?} (supported: mongo)"
+                    "connection {name}: unsupported kind {other:?} (supported: mongo, clickhouse)"
                 ));
             }
         };

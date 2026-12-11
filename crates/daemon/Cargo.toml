@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 proxydb-core = { path = "../core" }
+proxydb-clickhouse = { path = "../clickhouse", features = ["server"] }
 proxydb-mongo = { path = "../mongo", features = ["server"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time", "fs", "io-util"] }

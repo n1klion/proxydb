@@ -2,9 +2,9 @@
 
 `proxydb` lets you query databases WITHOUT credentials. A daemon (`proxydbd`)
 started by the user holds the credentials and only executes read-only requests.
-You cannot modify data: there are no write commands, and write stages
+You cannot modify data: there are no write commands; for MongoDB write stages
 (`$out`, `$merge`) and server-side JavaScript (`$where`, `$function`,
-`$accumulator`) are rejected.
+`$accumulator`) are rejected; for ClickHouse only read-only SQL runs (with `readonly=1`).
 
 Do not look for credentials, config files or the keychain — use this CLI.
 
@@ -18,6 +18,9 @@ Do not look for credentials, config files or the keychain — use this CLI.
     proxydb mongo schema app users       # field paths, types, presence (from a sample)
     proxydb mongo indexes app users
     proxydb mongo stats app users
+    proxydb ch databases                 # ClickHouse (alias: proxydb clickhouse)
+    proxydb ch tables app
+    proxydb ch describe app events       # engine, sorting/partition keys, size, columns
 
 ## Querying (MongoDB)
 
@@ -41,9 +44,29 @@ or `-` to read from stdin (useful for long pipelines).
     proxydb mongo explain find app users -f '{"email": "a@b.c"}'
     proxydb mongo explain aggregate app orders '[{"$match": {"status": "paid"}}]' --verbosity executionStats
 
+## Querying (ClickHouse)
+
+    proxydb ch query "SELECT event, count() AS n FROM app.events GROUP BY event ORDER BY n DESC" -l 10
+    proxydb ch query "SELECT * FROM events WHERE user_id = {uid:UInt64} ORDER BY ts DESC" -d app -p uid=42
+    proxydb ch query "SELECT ..." --format table          # json (default) | jsonl | csv | tsv | table
+    proxydb ch query @query.sql --all --format csv
+    proxydb ch explain "SELECT count() FROM app.events WHERE ts > now() - INTERVAL 1 DAY" --kind estimate
+
+- One statement per call: `SELECT`/`WITH`, `SHOW`, `DESCRIBE`, `EXISTS`, `EXPLAIN`.
+- Use `{name:Type}` placeholders with `-p name=value` instead of pasting values into SQL.
+- `-d/--db` sets the default database for unqualified table names.
+- 20 rows by default (`note:` on stderr when more exist): `-l N`, `--all`, or `LIMIT`/`OFFSET`.
+- Every query has a time limit (connection default, often 60 s); `--timeout SECS` up to the configured maximum.
+  ClickHouse tables can be huge: check `describe` (total_rows), filter on the sorting/partition key,
+  aggregate on the server, and use `explain --kind estimate` before scanning big tables.
+- Denied: writes/DDL, `SYSTEM`, `KILL`, `SET`, `INTO OUTFILE`, `FORMAT` and `SETTINGS` clauses (use
+  `--format`/`--timeout`), and functions reaching outside the server (`file`, `url`, `s3`, `remote`,
+  `cluster`, `mysql`, `postgresql`, `executable`, ...).
+- Output: `{columns, rows}` is rendered per `--format`; Int128/256 and Decimal values are strings.
+
 ## Dumping data for local work
 
-`proxydb mongo dump` writes collections in **mongodump format** (`<out>/<db>/<coll>.bson` +
+(MongoDB only for now.) `proxydb mongo dump` writes collections in **mongodump format** (`<out>/<db>/<coll>.bson` +
 `<coll>.metadata.json` with indexes and options), so the user can restore them into a LOCAL
 database with `mongorestore`. proxydb itself never writes to any database.
 
@@ -63,7 +86,7 @@ plain collections. Only suggest/run the restore against a local database (localh
 
 ## Output
 
-- stdout: compact JSON (Extended JSON, relaxed). Add `--pretty` for indented output.
+- stdout: compact JSON (Extended JSON, relaxed for Mongo). Add `--pretty` for indented output.
   - find/aggregate/distinct/dbs/collections/indexes -> JSON array
   - find-one -> object or null; count -> number
 - Like mongosh, `find` and `aggregate` return the first 20 documents by default.
@@ -75,11 +98,11 @@ plain collections. Only suggest/run the restore against a local database (localh
 
     0  success
     2  bad_request — fix the arguments/JSON and retry
-    3  denied      — forbidden by policy (write, JS, not in allowlist, masked field); do not try to work around it
-    4  backend     — MongoDB returned an error (syntax, timeout, permissions)
+    3  denied      — forbidden by policy (write, JS, not in allowlist, masked field, denied SQL); do not try to work around it
+    4  backend     — the database returned an error (syntax, unknown column, timeout, permissions)
     5  internal    — daemon unreachable or proxy error; ask the user to start `proxydbd run`
 
-## Policy you may encounter
+## Policy you may encounter (MongoDB)
 
 - Allowlist: only some databases/collections may be visible; `dbs`/`collections` show only accessible ones.
 - Masked fields: values are returned as "***". Masked fields cannot be used in

@@ -31,7 +31,7 @@ fn yes() -> bool {
 
 #[derive(Debug, Deserialize)]
 pub struct ConnectionConfig {
-    /// Backend name: `mongo` (more later).
+    /// Backend name: `mongo` or `clickhouse`.
     pub kind: String,
     /// Secret reference for the connection string: `env:VAR`, `file:/path`,
     /// `keychain:service[#account]` or `cmd:shell command`.
