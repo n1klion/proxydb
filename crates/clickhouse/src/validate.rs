@@ -279,6 +279,12 @@ fn is_read_root(n: &str) -> bool {
         .any(|p| n.starts_with(p))
 }
 
+/// Whether the parse tree has a `Set` node (a `SETTINGS` clause). User SQL cannot contain
+/// SETTINGS (denied by [`check_sql`]), so a `Set` node can only be the clause proxydb appended.
+pub fn has_settings_node(lines: &[String]) -> bool {
+    lines.iter().any(|l| node(l) == "Set")
+}
+
 /// Server-side parse tree check (`EXPLAIN AST` lines).
 pub fn check_ast(lines: &[String], table_functions: &HashSet<String>) -> Result<(), SqlError> {
     let root = lines
@@ -445,6 +451,10 @@ mod tests {
         assert!(check_ast(&explain_ok, &tf).is_ok());
         let explain_bad = lines("Explain EXPLAIN (children 1)\n InsertQuery (children 1)");
         assert!(matches!(check_ast(&explain_bad, &tf), Err(SqlError::Denied(_))));
+        assert!(has_settings_node(&lines(
+            "SelectWithUnionQuery (children 1)\n ExpressionList (children 2)\n  SelectQuery (children 2)\n   Set"
+        )));
+        assert!(!has_settings_node(&ok));
         let spaced = lines("SelectWithUnionQuery\n    Function file (children 1)");
         assert!(matches!(check_ast(&spaced, &tf), Err(SqlError::Denied(_))));
     }

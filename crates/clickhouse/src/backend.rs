@@ -15,7 +15,7 @@ use tokio::sync::OnceCell;
 use crate::proto::{
     ChOp, DATABASES_SQL, DESCRIBE_COLUMNS_SQL, DESCRIBE_TABLE_SQL, ExplainArgs, QueryArgs, TABLES_SQL, render,
 };
-use crate::validate::{SqlError, check_ast, check_sql};
+use crate::validate::{SqlError, check_ast, check_sql, has_settings_node};
 
 /// Stop reading a result after this many bytes (protects the daemon and the client).
 const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
@@ -51,10 +51,46 @@ pub struct ClickHouseConnection {
     max_timeout: u64,
     /// `system.table_functions`, loaded on first use.
     table_functions: OnceCell<HashSet<String>>,
-    /// `readonly` of the user's profile, detected on first use.
-    readonly_level: OnceCell<u8>,
+    /// How settings reach the server, detected on first use.
+    mode: OnceCell<Mode>,
     /// Strings that must never appear in error messages (URI, password).
     secrets: Vec<String>,
+}
+
+/// Read-only probe: the profile's `readonly`, the effective `max_execution_time` and database.
+const PROBE_SQL: &str =
+    "SELECT toUInt64(getSetting('readonly')), toUInt64(getSetting('max_execution_time')), currentDatabase()";
+
+/// How the daemon's settings (`max_execution_time`, `limit`, `readonly=1`) reach the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    /// URL parameters (plain ClickHouse HTTP interface).
+    Url,
+    /// A `SETTINGS` clause appended to the query (a proxy in front drops URL settings).
+    Clause,
+    /// Neither takes effect: only proxydb's validation protects the data.
+    Off,
+}
+
+/// Detected per connection:
+/// - `level` — `readonly` of the user's own profile: 0 → the daemon adds `readonly=1`;
+///   2 → already read-only (`readonly` itself cannot be changed); 1 → no setting may be changed at all;
+/// - `via` — how settings are delivered;
+/// - `database_param` — whether the `database` URL parameter reaches the server.
+#[derive(Debug, Clone, Copy)]
+struct Mode {
+    level: u8,
+    via: Via,
+    database_param: bool,
+}
+
+impl Mode {
+    /// No settings at all: used for the detection probes.
+    const BARE: Mode = Mode {
+        level: 1,
+        via: Via::Off,
+        database_param: true,
+    };
 }
 
 /// A result set: column names/types and rows (JSON values).
@@ -170,7 +206,7 @@ impl ClickHouseConnection {
             timeout: settings.timeout,
             max_timeout,
             table_functions: OnceCell::new(),
-            readonly_level: OnceCell::new(),
+            mode: OnceCell::new(),
             secrets,
         })
     }
@@ -197,37 +233,102 @@ impl ClickHouseConnection {
         }
     }
 
-    /// `readonly` level of the user's own profile, detected once (`getSetting` changes nothing):
-    /// - 0: the daemon sets its settings and `readonly=1` last, so nothing can lift it;
-    /// - 2: already read-only (and `readonly` itself cannot be changed) — settings without `readonly`;
-    /// - 1: no setting may be changed at all — only `default_format`; the time limit is the
-    ///   profile's `max_execution_time` plus the daemon's HTTP timeout.
-    async fn readonly_level(&self) -> Result<u8, ProxyError> {
-        self.readonly_level
-            .get_or_try_init(|| async {
-                let r = self
-                    .fetch_at(1, "SELECT toUInt8(getSetting('readonly'))", None, &BTreeMap::new(), None, AST_TIMEOUT_SECS)
-                    .await?;
-                let level = r
-                    .rows
-                    .first()
-                    .and_then(|row| row.first())
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u8;
-                if level == 1 {
-                    eprintln!(
-                        "proxydbd: warning: ClickHouse user {:?} has readonly=1 in its profile, so proxydb cannot set \
-                         max_execution_time; set it in the user's profile (proxydb still aborts the HTTP request after the timeout)",
-                        self.user
-                    );
-                }
-                Ok(level)
-            })
-            .await
-            .copied()
+    /// How this connection applies its settings, detected once with read-only probes
+    /// (`getSetting` changes nothing). See [`Mode`].
+    async fn mode(&self) -> Result<Mode, ProxyError> {
+        self.mode.get_or_try_init(|| self.detect_mode()).await.copied()
     }
 
-    /// Run one statement with settings matching the user's profile (see [`Self::readonly_level`]).
+    async fn detect_mode(&self) -> Result<Mode, ProxyError> {
+        let none = BTreeMap::new();
+        let read = |r: Rows| -> (u64, u64, String) {
+            let row = r.rows.into_iter().next().unwrap_or_default();
+            (
+                row.first().and_then(Value::as_u64).unwrap_or(0),
+                row.get(1).and_then(Value::as_u64).unwrap_or(0),
+                row.get(2).and_then(Value::as_str).unwrap_or("").to_string(),
+            )
+        };
+        // 1. The profile's own `readonly`, and whether the `database` URL parameter reaches the server.
+        let (level, database_param) = match self
+            .fetch_at(Mode::BARE, PROBE_SQL, Some("system"), &none, None, AST_TIMEOUT_SECS)
+            .await
+        {
+            Ok(r) => {
+                let (ro, _, db) = read(r);
+                (ro as u8, db == "system")
+            }
+            Err(_) => {
+                let bare = Mode {
+                    database_param: false,
+                    ..Mode::BARE
+                };
+                let (ro, _, _) = read(
+                    self.fetch_at(bare, PROBE_SQL, None, &none, None, AST_TIMEOUT_SECS)
+                        .await?,
+                );
+                (ro as u8, false)
+            }
+        };
+        // 2. Which way of sending settings actually takes effect: URL parameters, or a SETTINGS
+        //    clause in the query (proxies like chproxy drop unknown URL parameters).
+        let mut via = Via::Off;
+        if level != 1 {
+            for candidate in [Via::Url, Via::Clause] {
+                let m = Mode {
+                    level,
+                    via: candidate,
+                    database_param,
+                };
+                if let Ok(r) = self.fetch_at(m, PROBE_SQL, None, &none, None, self.timeout).await {
+                    let (ro, met, _) = read(r);
+                    if met == self.timeout && (level != 0 || ro == 1) {
+                        via = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+        let who = format!(
+            "ClickHouse user {:?} at {}",
+            self.user,
+            self.base.host_str().unwrap_or("?")
+        );
+        match (level, via) {
+            (1, _) => eprintln!(
+                "proxydbd: warning: {who} has readonly=1 in its profile, so proxydb cannot set max_execution_time; \
+                 set it in the user's profile (proxydb still aborts the HTTP request after the timeout)"
+            ),
+            (_, Via::Clause) => eprintln!(
+                "proxydbd: note: {who}: settings in the URL are dropped on the way to the server (a proxy such as \
+                 chproxy?); sending them in the query's SETTINGS clause instead"
+            ),
+            (0, Via::Off) => eprintln!(
+                "proxydbd: warning: {who}: the server ignores proxydb's settings (URL and SETTINGS clause), so \
+                 readonly=1 and max_execution_time are NOT enforced by ClickHouse on this connection. Writes are \
+                 still blocked by proxydb's SQL validation (lexer + EXPLAIN AST); the time limit is enforced by \
+                 aborting the HTTP request. Use a ClickHouse user with readonly=1 in its profile for defense in depth"
+            ),
+            (_, Via::Off) => eprintln!(
+                "proxydbd: warning: {who}: the server ignores max_execution_time from proxydb; the time limit is \
+                 enforced by aborting the HTTP request"
+            ),
+            _ => {}
+        }
+        if !database_param && self.database.is_some() {
+            eprintln!(
+                "proxydbd: warning: {who}: the `database` parameter does not reach the server, so ?database= in the \
+                 URI is ignored; qualify table names as db.table"
+            );
+        }
+        Ok(Mode {
+            level,
+            via,
+            database_param,
+        })
+    }
+
+    /// Run one statement with settings applied as detected (see [`Mode`]).
     async fn fetch(
         &self,
         sql: &str,
@@ -236,35 +337,46 @@ impl ClickHouseConnection {
         limit: Option<u64>,
         timeout: u64,
     ) -> Result<Rows, ProxyError> {
-        let level = self.readonly_level().await?;
-        self.fetch_at(level, sql, db, params, limit, timeout).await
+        let mode = self.mode().await?;
+        self.fetch_at(mode, sql, db, params, limit, timeout).await
     }
 
-    /// Settings are applied in order and `readonly=1` goes last, so nothing in the request
-    /// (or the query's own SETTINGS) can lift it.
+    /// Settings go last (`readonly=1` at the very end), so nothing in the request can lift them;
+    /// the query itself cannot carry SETTINGS (denied by the validator).
     async fn fetch_at(
         &self,
-        level: u8,
+        mode: Mode,
         sql: &str,
         db: Option<&str>,
         params: &BTreeMap<String, String>,
         limit: Option<u64>,
         timeout: u64,
     ) -> Result<Rows, ProxyError> {
+        let mut settings: Vec<(&str, String)> = Vec::new();
+        if mode.level != 1 && mode.via != Via::Off {
+            settings.push(("max_execution_time", timeout.to_string()));
+            settings.push(("cancel_http_readonly_queries_on_client_close", "1".into()));
+            if let Some(n) = limit {
+                settings.push(("limit", n.saturating_add(1).to_string()));
+            }
+            if mode.level == 0 {
+                settings.push(("readonly", "1".into()));
+            }
+        }
+        if db.is_some() && !mode.database_param {
+            return Err(ProxyError::bad_request(
+                "this connection cannot set a default database (the `database` parameter does not reach the \
+                 server, e.g. behind chproxy); qualify table names as db.table instead of -d/--db",
+            ));
+        }
+
         let mut url = self.base.clone();
         {
             let mut q = url.query_pairs_mut();
-            if let Some(db) = db.or(self.database.as_deref()) {
+            if let Some(db) = db.or(self.database.as_deref().filter(|_| mode.database_param)) {
                 q.append_pair("database", db);
             }
             q.append_pair("default_format", "JSONCompactEachRowWithNamesAndTypes");
-            if level != 1 {
-                q.append_pair("max_execution_time", &timeout.to_string());
-                q.append_pair("cancel_http_readonly_queries_on_client_close", "1");
-                if let Some(n) = limit {
-                    q.append_pair("limit", &(n.saturating_add(1)).to_string());
-                }
-            }
             for (k, v) in params {
                 if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                     return Err(ProxyError::bad_request(format!(
@@ -273,24 +385,34 @@ impl ClickHouseConnection {
                 }
                 q.append_pair(&format!("param_{k}"), v);
             }
-            if level == 0 {
-                q.append_pair("readonly", "1");
+            if mode.via == Via::Url {
+                for (k, v) in &settings {
+                    q.append_pair(k, v);
+                }
             }
         }
+        let body = if mode.via == Via::Clause && !settings.is_empty() {
+            let list: Vec<String> = settings.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            // New line: the statement may end with a `--` comment.
+            format!("{sql}\nSETTINGS {}", list.join(", "))
+        } else {
+            sql.to_string()
+        };
+        let server_limit = mode.level != 1 && mode.via != Via::Off;
 
         let resp = self
             .http
             .post(url)
             .header("X-ClickHouse-User", &self.user)
             .header("X-ClickHouse-Key", &self.password)
-            // With max_execution_time set the server stops the query itself (and reports it);
-            // otherwise (readonly=1 profile) the daemon's HTTP timeout is the limit.
-            .timeout(Duration::from_secs(if level == 1 {
-                timeout
-            } else {
+            // With max_execution_time applied the server stops the query itself (and reports it);
+            // otherwise the daemon's HTTP timeout is the limit.
+            .timeout(Duration::from_secs(if server_limit {
                 timeout + HTTP_SLACK_SECS
+            } else {
+                timeout
             }))
-            .body(sql.to_string())
+            .body(body)
             .send()
             .await
             .map_err(|e| self.http_err(e, timeout))?;
@@ -443,8 +565,11 @@ impl ClickHouseConnection {
         params: &BTreeMap<String, String>,
     ) -> Result<String, ProxyError> {
         let stmt = check_sql(sql).map_err(sql_err)?;
+        let mode = self.mode().await?;
+        // In Clause mode the tree is built from the exact text that will run (statement + our
+        // SETTINGS), so it also proves the server parsed our SETTINGS as settings.
         let ast = self
-            .fetch(&format!("EXPLAIN AST {stmt}"), db, params, None, AST_TIMEOUT_SECS)
+            .fetch_at(mode, &format!("EXPLAIN AST {stmt}"), db, params, None, AST_TIMEOUT_SECS)
             .await?;
         let lines: Vec<String> = ast
             .rows
@@ -453,6 +578,12 @@ impl ClickHouseConnection {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
         check_ast(&lines, self.table_functions().await).map_err(sql_err)?;
+        if mode.via == Via::Clause && mode.level != 1 && !has_settings_node(&lines) {
+            return Err(ProxyError::denied(
+                "query rejected: the read-only SETTINGS clause appended by proxydb was not parsed as settings \
+                 (does the query end with an incomplete clause?)",
+            ));
+        }
         Ok(stmt)
     }
 
@@ -623,6 +754,8 @@ impl Connection for ClickHouseConnection {
     }
 
     async fn health(&self) -> Result<(), ProxyError> {
+        // Detects (and reports) how settings reach the server before the first real query.
+        self.mode().await?;
         self.fetch("SELECT 1", None, &BTreeMap::new(), None, 10)
             .await
             .map(|_| ())
