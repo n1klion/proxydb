@@ -13,6 +13,7 @@ path = "src/main.rs"
 bson = "2.15"
 flate2 = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
+proxydb-clickhouse = { path = "../clickhouse" }
 proxydb-core = { path = "../core" }
 proxydb-mongo = { path = "../mongo" }
 serde_json = { version = "1", features = ["preserve_order"] }

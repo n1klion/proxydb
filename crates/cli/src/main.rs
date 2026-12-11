@@ -13,6 +13,7 @@ use proxydb_mongo::proto::{
 };
 use serde_json::Value;
 
+mod ch;
 mod dump;
 
 const GUIDE: &str = include_str!("guide.md");
@@ -27,9 +28,12 @@ Quick start:
   proxydb mongo collections <db>         List collections
   proxydb mongo schema <db> <coll>       Infer fields and types
   proxydb mongo find <db> <coll> -f '{\"status\": \"active\"}' -l 5
+  proxydb ch databases                   ClickHouse: list databases (alias: proxydb clickhouse)
+  proxydb ch describe <db> <table>       Columns, types, engine, sorting key
+  proxydb ch query \"SELECT ...\" -l 5     Read-only SQL
 
-JSON arguments use MongoDB Extended JSON ({\"$oid\": \"...\"}, {\"$date\": \"...\"}).
-Any JSON argument may be @file.json or - (stdin).
+Mongo JSON arguments use MongoDB Extended JSON ({\"$oid\": \"...\"}, {\"$date\": \"...\"}).
+Any JSON/SQL argument may be @file or - (stdin).
 
 Exit codes: 0 ok, 2 bad request, 3 denied by policy, 4 database error, 5 daemon/proxy error.";
 
@@ -58,6 +62,9 @@ enum Command {
     /// Read-only MongoDB queries
     #[command(after_long_help = MONGO_HELP)]
     Mongo(MongoCli),
+    /// Read-only ClickHouse SQL
+    #[command(name = "ch", visible_alias = "clickhouse", after_long_help = ch::HELP)]
+    Ch(ch::ChCli),
 }
 
 const MONGO_HELP: &str = "\
@@ -446,6 +453,23 @@ async fn run(cli: Cli) -> Result<(), ProxyError> {
     {
         return dump::run(&socket, m.conn.clone(), d, cli.pretty).await;
     }
+    if let Command::Ch(c) = &cli.command {
+        let request = Request::Query {
+            conn: c.conn.clone(),
+            backend: proxydb_clickhouse::KIND.into(),
+            op: serde_json::to_value(ch::op(&c.command)?).map_err(|e| ProxyError::internal(e.to_string()))?,
+        };
+        return match proxydb_core::client::call(&socket, &request).await? {
+            Response::Ok { data, notice, .. } => {
+                ch::print(&c.command, &data, cli.pretty);
+                if let Some(n) = notice {
+                    eprintln!("note: {n}");
+                }
+                Ok(())
+            }
+            Response::Err { error, .. } => Err(error),
+        };
+    }
     let request = match cli.command {
         Command::Guide => {
             print!("{GUIDE}");
@@ -458,6 +482,7 @@ async fn run(cli: Cli) -> Result<(), ProxyError> {
             backend: proxydb_mongo::KIND.into(),
             op: serde_json::to_value(mongo_op(m.command)?).map_err(|e| ProxyError::internal(e.to_string()))?,
         },
+        Command::Ch(_) => unreachable!("handled above"),
     };
     match proxydb_core::client::call(&socket, &request).await? {
         Response::Ok { data, notice, .. } => {

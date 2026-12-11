@@ -26,3 +26,13 @@ mask = [
 [connections.stage]
 kind = "mongo"
 uri = "env:MONGO_STAGE_URI"
+
+# ClickHouse over the HTTP interface: https://USER:PASSWORD@HOST:8443/ (or http://…:8123).
+# Optional `?database=DB` sets the default database; no other URI parameters are accepted.
+# Every query runs with readonly=1 and is validated; `allow`/`mask` are not supported here yet —
+# restrict tables/columns with ClickHouse grants for this user.
+[connections.analytics]
+kind = "clickhouse"
+uri = "keychain:proxydb-ch-dev"
+timeout = 60        # max_execution_time in seconds (default 60)
+max_timeout = 300   # largest per-query --timeout the agent may ask for (default = timeout)

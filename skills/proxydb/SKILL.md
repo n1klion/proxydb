@@ -1,6 +1,6 @@
 ---
 name: proxydb
-description: "Read-only access to the user's databases (MongoDB) through the `proxydb` CLI — list dbs/collections, schema, find, count, distinct, aggregate, explain, and dumping collections (mongodump format) to restore into a local DB. Use whenever the user asks about data in a database (e.g. \"what's in the orders collection on dev\", \"how many users…\", \"pull dev data locally\")."
+description: "Read-only access to the user's databases (MongoDB and ClickHouse) through the `proxydb` CLI — MongoDB: list dbs/collections, schema, find, count, distinct, aggregate, explain, dumps for a local restore; ClickHouse: databases, tables, describe, read-only SQL queries, explain. Use whenever the user asks about data in a database (e.g. \"what's in the orders collection on dev\", \"how many events yesterday in clickhouse\", \"pull dev data locally\")."
 trigger: /proxydb
 ---
 
@@ -12,7 +12,7 @@ the user runs; you never see them. Every request is written to an audit log the 
 ## Rules
 
 - Use `proxydb` for every database read. Never look for credentials (config, Keychain, env, `ps`),
-  never run `proxydbd`, never connect with `mongosh`/drivers directly.
+  never run `proxydbd`, never connect with `mongosh`/`clickhouse-client`/drivers/HTTP directly.
 - Writes are impossible by design. If the user asks for a change, show the query they could run
   themselves instead of trying to work around the proxy.
 - `error [denied]` (exit 3) is policy: do not retry variations to get around it; tell the user what
@@ -23,15 +23,40 @@ the user runs; you never see them. Every request is written to an audit log the 
 
 ## Workflow
 
-1. Orient: `proxydb connections` → `proxydb mongo dbs` → `proxydb mongo collections <db>`.
+1. Orient: `proxydb connections` (shows each alias's kind) → `proxydb mongo dbs` → `proxydb mongo collections <db>`
+   (ClickHouse: `proxydb ch databases` → `tables <db>` → `describe <db> <table>`).
    Collection names may differ from what the user says (`order` vs `orders`):
    list and match, then say which one you used.
-2. Learn the shape before querying: `proxydb mongo schema <db> <coll> --sample 200`
+2. Learn the shape before querying: `proxydb mongo schema <db> <coll> --sample 200` / `proxydb ch describe`
    (pipe to `jq -c '.fields[] | {path, types, presence}'` for big schemas).
 3. Query narrowly: projections, filters, `count`, `distinct`, `$group` — not whole collections.
 4. Answer with a table/summary; mention the connection, db and collection you used.
 
 `proxydb connections` lists the aliases; pick the one the user means (e.g. `dev`, `stage`).
+
+## Commands (ClickHouse)
+
+```sh
+proxydb ch [--conn ALIAS] databases                       # alias: proxydb clickhouse
+proxydb ch tables <db>
+proxydb ch describe <db> <table>                          # engine, sorting/partition key, rows, columns
+proxydb ch query "<SQL>" [-d DB] [-p NAME=VALUE]... [-l N | --all] [--format json|jsonl|csv|tsv|table] [--timeout SECS]
+proxydb ch explain "<SELECT>" [--kind plan|pipeline|syntax|ast|estimate|query-tree] [-d DB] [-p NAME=VALUE]...
+```
+
+- One read-only statement per call: `SELECT`/`WITH`, `SHOW`, `DESCRIBE`, `EXISTS`, `EXPLAIN`. SQL may be `@file.sql` or `-`.
+- Bind values with `{name:Type}` + `-p name=value`; don't paste user values into SQL.
+- Tables can be huge: `describe` first (total_rows, sorting key), filter on the sorting/partition key,
+  aggregate in SQL, `explain --kind estimate` before big scans. Queries have a time limit (`--timeout` up to the
+  configured max); on `TIMEOUT_EXCEEDED` narrow the query instead of raising the timeout blindly.
+- 20 rows by default (`note:` on stderr when more exist) → `-l N`, `--all`, or `LIMIT`/`OFFSET`.
+- Denied: writes/DDL, `SYSTEM`, `KILL`, `SET`, `INTO OUTFILE`, `FORMAT`/`SETTINGS` clauses (use `--format`/`--timeout`),
+  functions reaching outside the server (`file`, `url`, `s3`, `remote`, `cluster`, `mysql`, …).
+
+```sh
+proxydb ch query "SELECT toDate(ts) AS d, count() AS n FROM app.events WHERE ts >= today() - 7 GROUP BY d ORDER BY d" --format table
+proxydb ch query "SELECT * FROM app.events WHERE user_id = {uid:UInt64} ORDER BY ts DESC" -p uid=42 -l 5
+```
 
 ## Commands (MongoDB)
 
@@ -93,7 +118,7 @@ collections. The summary JSON lists per-collection counts and failures (exit cod
   exist → `--skip N` for the next page, `-l N`, or `--all`.
 - Use `jq` to shape results for the user, e.g. `| jq -r '.[] | [.code, .network] | @tsv' | column -t`.
 
-## Policy you may hit
+## Policy you may hit (MongoDB)
 
 - Allowlist: only listed namespaces are visible; `system.*` hidden.
 - Denied always: `$out`, `$merge`, `$where`, `$function`, `$accumulator`, admin stages (`$currentOp`, …).
