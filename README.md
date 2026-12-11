@@ -45,6 +45,9 @@ SQL is free-form, so protection is layered — any ClickHouse user is safe throu
 - **`readonly=1` on every request** — the server itself rejects `INSERT`, `ALTER` (incl. mutations), `DELETE`,
   `UPDATE`, `DROP`, `TRUNCATE`, `CREATE`, `RENAME`, `OPTIMIZE`, `SYSTEM` and setting changes. It is sent last, so
   nothing in the request can lift it. Users whose profile already has `readonly=1`/`2` are detected and handled.
+  The daemon verifies that its settings actually take effect: behind a proxy that drops URL settings (e.g. chproxy)
+  it sends them in a `SETTINGS` clause instead (and checks in the parse tree that the server read it as settings);
+  if neither works, it says so loudly at startup and relies on the validation below.
 - **Validation with ClickHouse's own grammar** before anything runs:
   - a port of ClickHouse's SQL lexer (`src/Parsers/Lexer.cpp`) tokenizes the query exactly like the server does
     (strings, `#`/`--`/nested `/* */` comments, `$$heredocs$$`), so nothing can hide from the checks: one statement
@@ -281,6 +284,9 @@ jq -c 'select(.status != "ok")' ~/.proxydb/audit.jsonl
 - ClickHouse: no table allowlist ([#4](https://github.com/n1klion/proxydb/issues/4)), no column masking
   ([#5](https://github.com/n1klion/proxydb/issues/5)), no dumps ([#3](https://github.com/n1klion/proxydb/issues/3));
   external table functions cannot be enabled yet ([#2](https://github.com/n1klion/proxydb/issues/2)).
+- Behind chproxy (or any proxy that drops URL parameters) settings are sent in a `SETTINGS` clause; if the proxy also
+  drops `database`, `-d/--db` is refused — qualify table names as `db.table`. `proxydbd check` prints how each
+  ClickHouse connection applies its settings.
 - ClickHouse users with `readonly=1` in their profile do not allow changing *any* setting, so proxydb cannot set
   `max_execution_time` for them: set it in the user's profile. proxydb still aborts the HTTP request after the timeout.
 - Heavy queries are bounded by time (`timeout`), not by memory or rows scanned; use ClickHouse profiles/quotas
